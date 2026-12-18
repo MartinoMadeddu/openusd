@@ -1,6 +1,6 @@
 //! Binary file format (`usdc`) implementation.
 
-use std::{borrow::Cow, fmt::Debug, fs, io, mem, path::Path, str};
+use std::{borrow::Cow, fmt::Debug, fs, io, mem, path::Path, str, sync::OnceLock};
 
 use layout::ValueRep;
 
@@ -148,6 +148,18 @@ struct Spec {
     /// order. `Some` sets or overrides a field; `None` tombstones one so it
     /// reads as absent even when the crate holds it.
     authored: Vec<(String, Option<vt::Value>)>,
+    /// The crate's `timeSamples` field, decoded the first time it is read.
+    ///
+    /// The field holds every sample's value, and composition reads it whole
+    /// for each query of the attribute: its value at a time, its sample
+    /// times, whether it varies, the samples bracketing a time. Decoding it
+    /// each time made reading an attribute's `n` samples one by one cost `n`
+    /// decodes of all `n` arrays. Kept here, it is decoded once and every
+    /// later read borrows it, for as long as the layer is open.
+    ///
+    /// Only the crate's own field: an authored override is read from
+    /// `authored` first, so it never reaches this.
+    time_samples: OnceLock<Option<vt::Value>>,
 }
 
 impl Spec {
@@ -212,11 +224,27 @@ impl CrateData {
                     ty: spec.spec_type,
                     fieldset: Some(spec.fieldset_index),
                     authored: Vec::new(),
+                    time_samples: OnceLock::new(),
                 },
             );
         }
 
         Ok(Self { file, data })
+    }
+
+    /// The crate's value of `field` on the spec whose fieldset starts at
+    /// `start`, decoded; `None` when the spec has no such field.
+    fn decode_field(&self, path: &sdf::Path, start: usize, field: &str) -> Result<Option<vt::Value>, sdf::DataError> {
+        let Some((_, rep)) = crate_fields(&self.file, start).find(|(name, _)| *name == field) else {
+            return Ok(None);
+        };
+        // The decoder's typed `ReadError` is boxed as the `DataError`'s source:
+        // the box is the layering seam that keeps `sdf` below this format.
+        self.file.value(rep).map(Some).map_err(|e| sdf::DataError::Decode {
+            path: path.clone(),
+            field: field.to_owned(),
+            source: Box::new(e),
+        })
     }
 }
 
@@ -280,20 +308,14 @@ impl sdf::AbstractData for CrateData {
         let Some(start) = spec.fieldset else {
             return Ok(None);
         };
-        let rep = crate_fields(&self.file, start)
-            .find(|(name, _)| *name == field)
-            .map(|(_, rep)| rep);
-        let Some(rep) = rep else {
-            return Ok(None);
-        };
-        // The decoder's typed `ReadError` is boxed as the `DataError`'s source:
-        // the box is the layering seam that keeps `sdf` below this format.
-        let value = self.file.value(rep).map_err(|e| sdf::DataError::Decode {
-            path: path.clone(),
-            field: field.to_owned(),
-            source: Box::new(e),
-        })?;
-        Ok(Some(Cow::Owned(value)))
+        if field == sdf::FieldKey::TimeSamples.as_str() {
+            if let Some(samples) = spec.time_samples.get() {
+                return Ok(samples.as_ref().map(Cow::Borrowed));
+            }
+            let samples = self.decode_field(path, start, field)?;
+            return Ok(spec.time_samples.get_or_init(|| samples).as_ref().map(Cow::Borrowed));
+        }
+        Ok(self.decode_field(path, start, field)?.map(Cow::Owned))
     }
 
     fn list_fields(&self, path: &sdf::Path) -> Option<Vec<String>> {
@@ -329,6 +351,7 @@ impl sdf::AbstractData for CrateData {
                 ty,
                 fieldset: None,
                 authored: Vec::new(),
+                time_samples: OnceLock::new(),
             },
         );
     }
@@ -1122,6 +1145,33 @@ mod tests {
 
         assert!(matches!(&samples[0].1, vt::Value::Double(x) if *x == 40.0_f64));
         assert!(matches!(samples[1].1, vt::Value::ValueBlock));
+
+        Ok(())
+    }
+
+    /// The time samples are decoded once and then lent out: a second read
+    /// borrows the first one's map, with the same values.
+    #[test]
+    fn test_time_samples_decoded_once() -> Result<()> {
+        let mut data = read_file("fixtures/timesamples.usdc")?;
+        let path = sdf::path("/Prim.prop")?;
+
+        {
+            let first = data.field(&path, "timeSamples")?;
+            let second = data.field(&path, "timeSamples")?;
+            assert!(matches!(first, Cow::Borrowed(_)));
+            assert!(matches!(second, Cow::Borrowed(_)));
+            assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+            assert_eq!(first.try_as_time_samples_ref().map(Vec::len), Some(2));
+        }
+
+        // An override authored over the crate's samples is read instead of
+        // them, and erasing the field hides both.
+        let authored = vt::Value::TimeSamples(vec![(1.0, vt::Value::Double(1.0))]);
+        data.set_field(&path, "timeSamples", authored.clone());
+        assert_eq!(data.field(&path, "timeSamples")?.as_ref(), &authored);
+        data.erase_field(&path, "timeSamples");
+        assert!(data.try_field(&path, "timeSamples")?.is_none());
 
         Ok(())
     }
