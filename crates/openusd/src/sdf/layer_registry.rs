@@ -317,6 +317,10 @@ impl From<sdf::LayerHandle> for LoadedLayer {
     }
 }
 
+/// The formats [`LayerRegistry::register_format`] adds to every registry made
+/// in this process.
+static PROCESS_FORMATS: Mutex<Vec<&'static dyn sdf::FileFormat>> = Mutex::new(Vec::new());
+
 impl Default for LayerRegistry {
     /// A registry over the filesystem [`DefaultResolver`](ar::DefaultResolver)
     /// and the built-in formats — what [`Stage::builder`](crate::usd::Stage)
@@ -348,11 +352,30 @@ impl LayerRegistry {
 
     /// A registry resolving asset paths through `dispatcher`.
     fn with_dispatcher(dispatcher: ar::Dispatcher) -> Self {
-        Self {
+        let registry = Self {
             resolver: Arc::new(dispatcher),
             formats: FormatSet::default(),
             store: Rc::default(),
             ahead: Rc::default(),
+        };
+        let registered = PROCESS_FORMATS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for format in registered {
+            registry.add_format(format);
+        }
+        registry
+    }
+
+    /// Reads layers in `format` in every registry made from now on, in this
+    /// process, after the built-in formats: as [`add_format`](Self::add_format)
+    /// does for one registry. For a format a program adds once, at start,
+    /// and that every stage must read, however it is opened (`Stage::open`
+    /// as well as a configured registry), as C++ registers a `SdfFileFormat`
+    /// plugin. Registering a format twice adds it once. Registries made
+    /// before keep the formats they had.
+    pub fn register_format(format: &'static dyn sdf::FileFormat) {
+        let mut registered = PROCESS_FORMATS.lock().unwrap_or_else(|e| e.into_inner());
+        if !registered.iter().any(|f| std::ptr::addr_eq(*f, format)) {
+            registered.push(format);
         }
     }
 
